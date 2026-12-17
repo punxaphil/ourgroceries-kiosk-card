@@ -38,6 +38,9 @@ _AUTH_COOKIE = "ourgroceries-auth"
 _LISTS_TTL = 15
 _CATEGORIES_TTL = 300
 _ITEM_LIST_MAP_TTL = 20
+# Short enough to stay fresh, long enough for the item-list map fetch
+# that follows a poll to reuse the current list instead of refetching it.
+_ITEMS_TTL = 5
 
 
 def _auto_reauth(func: Callable[..., Coroutine[Any, Any, Any]]):
@@ -245,7 +248,7 @@ class OurGroceriesAPI:
         """Return items for a specific list."""
         return await self._shared_call(
             f"items:{list_id}",
-            0,
+            _ITEMS_TTL,
             lambda: self._fetch_list_items(list_id),
         )
 
