@@ -5,7 +5,7 @@
  * Vanilla HTMLElement / Shadow DOM — no build step.
  */
 
-const OG_CARD_VERSION = '0.1.21';
+const OG_CARD_VERSION = '0.1.22';
 
 /* ------------------------------------------------------------------ */
 /*  Themes                                                             */
@@ -202,6 +202,10 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._autocompleteIdx = -1;
     this._statusTimeoutId = null;
     this._pollId = null;
+    this._pollInFlight = false;
+    this._itemsListId = null;
+    this._itemsLoading = false;
+    this._lastSnapshotJson = '';
     this._domBuilt = false;
     this._addViewHtmlCache = null;
     this._wizardStep = 1;
@@ -212,11 +216,17 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
     this._onSystemThemeChange = () => { if (this._config.theme === 'system') this._applyTheme(); };
     this._onViewportResize = () => this._applyAdminAddViewHeight();
+    this._onVisibilityChange = () => {
+      // Polling pauses while hidden (see _poll); refresh as soon as the
+      // card is visible again instead of waiting for the next tick.
+      if (!document.hidden && this._domBuilt) this._poll();
+    };
   }
 
   connectedCallback() {
     this._mediaQuery.addEventListener('change', this._onSystemThemeChange);
     window.addEventListener('resize', this._onViewportResize);
+    document.addEventListener('visibilitychange', this._onVisibilityChange);
     if (window.visualViewport) {
       window.visualViewport.addEventListener('resize', this._onViewportResize);
     }
@@ -226,6 +236,7 @@ class OurGroceriesKioskCard extends HTMLElement {
   disconnectedCallback() {
     this._mediaQuery.removeEventListener('change', this._onSystemThemeChange);
     window.removeEventListener('resize', this._onViewportResize);
+    document.removeEventListener('visibilitychange', this._onVisibilityChange);
     if (window.visualViewport) {
       window.visualViewport.removeEventListener('resize', this._onViewportResize);
     }
@@ -277,44 +288,191 @@ class OurGroceriesKioskCard extends HTMLElement {
 
   /* ---- Initial load ---- */
 
-  async _initialLoad() {
-    // Fetch lists and categories together — both are needed to render
-    // items grouped by category. Only get_item_list_map (expensive) is deferred.
+  _applyCategories(catResult) {
+    this._masterCategories = catResult.master_categories || {};
+    this._allCategories = catResult.categories || [];
+    this._categoryNameToId = catResult.category_name_to_id || {};
+    this._categoryIdMap = catResult.category_id_map || {};
+    this._masterItems = catResult.master_items || [];
+    this._masterNotes = {};
+    for (const mi of this._masterItems) { if (mi.note) this._masterNotes[mi.name.trim().toLowerCase()] = mi.note; }
+    this._invalidateAddViewCache();
+  }
+
+  _targetListName() {
+    if (this._config.list_mode === 'single' && this._config.locked_list) {
+      return this._config.locked_list;
+    }
+    return this._config.default_list || '';
+  }
+
+  /* ---- Last-known snapshot (stale-while-revalidate) ----
+   * The OurGroceries cloud takes ~120 ms per command even on a warm
+   * connection, and the master list alone can take ~1 s, so rendering
+   * only after fresh data arrives always feels slow next to the native
+   * app.  Like the native app, render the last known data immediately
+   * and refresh it in the background. */
+
+  _snapshotKey() {
+    const userId = (this._hass && this._hass.user && this._hass.user.id) || 'anon';
+    const target = this._targetListName() || '__all__';
+    return `og-kiosk-snapshot-v1:${userId}:${target.toLowerCase()}`;
+  }
+
+  _saveSnapshot() {
     try {
-      const [listsResult, catResult] = await Promise.all([
-        this._ws('ourgroceries_kiosk/get_lists'),
-        this._ws('ourgroceries_kiosk/get_categories'),
-      ]);
-      this._lists = listsResult.lists || [];
-      this._masterCategories = catResult.master_categories || {};
-      this._allCategories = catResult.categories || [];
-      this._categoryNameToId = catResult.category_name_to_id || {};
-      this._categoryIdMap = catResult.category_id_map || {};
-      this._masterItems = catResult.master_items || [];
+      const snapshot = {
+        saved_at: Date.now(),
+        lists: this._lists,
+        items: this._items,
+        items_list_id: this._itemsListId,
+        current_list_id: this._currentListId,
+        current_list_name: this._currentListName,
+        master_categories: this._masterCategories,
+        all_categories: this._allCategories,
+        category_name_to_id: this._categoryNameToId,
+        category_id_map: this._categoryIdMap,
+        master_items: this._masterItems,
+        item_list_map: this._itemListMap,
+      };
+      const json = JSON.stringify(snapshot);
+      // Skip the write when nothing changed (polls hit this often).
+      // saved_at changes every time, so compare without it.
+      const { saved_at, ...rest } = snapshot;
+      const comparable = JSON.stringify(rest);
+      if (comparable === this._lastSnapshotJson) return;
+      this._lastSnapshotJson = comparable;
+      localStorage.setItem(this._snapshotKey(), json);
+    } catch (_) { /* localStorage full or unavailable */ }
+  }
+
+  _restoreSnapshot() {
+    try {
+      const raw = localStorage.getItem(this._snapshotKey());
+      if (!raw) return false;
+      const snapshot = JSON.parse(raw);
+      if (!snapshot || !Array.isArray(snapshot.lists)) return false;
+      // A week-old snapshot is still a better first paint than a
+      // spinner; anything older is likely a different household setup.
+      if (Date.now() - (snapshot.saved_at || 0) > 7 * 24 * 3600 * 1000) return false;
+
+      const target = this._targetListName();
+      if (target) {
+        if (!snapshot.current_list_id
+          || (snapshot.current_list_name || '').toLowerCase() !== target.toLowerCase()) {
+          return false;
+        }
+      }
+
+      this._lists = snapshot.lists || [];
+      this._items = snapshot.items || [];
+      this._itemsListId = snapshot.items_list_id || null;
+      this._currentListId = snapshot.current_list_id || null;
+      this._currentListName = snapshot.current_list_name || '';
+      this._masterCategories = snapshot.master_categories || {};
+      this._allCategories = snapshot.all_categories || [];
+      this._categoryNameToId = snapshot.category_name_to_id || {};
+      this._categoryIdMap = snapshot.category_id_map || {};
+      this._masterItems = snapshot.master_items || [];
       this._masterNotes = {};
       for (const mi of this._masterItems) { if (mi.note) this._masterNotes[mi.name.trim().toLowerCase()] = mi.note; }
-    } catch (err) {
-      console.error('OG Kiosk: initial load failed', err);
-      this._lists = [];
+      this._itemListMap = snapshot.item_list_map || {};
+      this._invalidateAddViewCache();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async _initialLoad() {
+    const targetName = this._targetListName();
+    const isWizard = !this._config.theme || this._config.theme === '';
+
+    // First paint from the last known snapshot, if we have one.
+    let renderedFromSnapshot = false;
+    if (!isWizard && this._restoreSnapshot()) {
+      if (targetName && this._currentListId) this._renderListView();
+      else this._renderLists();
+      renderedFromSnapshot = true;
     }
 
-    // Render the initial view immediately
-    if (!this._config.theme || this._config.theme === '') {
+    // Fetch lists and categories together.  When a snapshot told us
+    // which list to open, fetch its items in the same roundtrip wave
+    // instead of waiting for the lists first.
+    let loadFailed = false;
+    try {
+      const itemsPromise = renderedFromSnapshot && this._currentListId
+        ? this._ws('ourgroceries_kiosk/get_list_items', { list_id: this._currentListId })
+            .catch(() => null)
+        : Promise.resolve(null);
+      const [listsResult, catResult, itemsResult] = await Promise.all([
+        this._ws('ourgroceries_kiosk/get_lists'),
+        this._ws('ourgroceries_kiosk/get_categories'),
+        itemsPromise,
+      ]);
+      this._lists = listsResult.lists || [];
+      this._applyCategories(catResult);
+      if (itemsResult && this._itemsListId === this._currentListId) {
+        this._items = itemsResult.items || [];
+        this._itemsLoading = false;
+      }
+    } catch (err) {
+      console.error('OG Kiosk: initial load failed', err);
+      loadFailed = true;
+      if (!renderedFromSnapshot) this._lists = [];
+    }
+
+    if (isWizard) {
       this._wizardStep = 1;
       this._renderWizard();
-    } else if (this._config.list_mode === 'single' && this._config.locked_list) {
-      await this._navigateToListByName(this._config.locked_list);
-    } else if (this._config.default_list) {
-      await this._navigateToListByName(this._config.default_list);
-    } else {
-      this._renderLists();
+    } else if (!renderedFromSnapshot) {
+      if (targetName) {
+        await this._navigateToListByName(targetName);
+      } else {
+        this._renderLists();
+      }
+    } else if (!loadFailed) {
+      // Refresh the snapshot view in place.  Views the user may already
+      // have moved into (add/edit/settings) keep their DOM — and with
+      // it focus and text selection in the add input — untouched.
+      if (targetName) {
+        const list = this._lists.find(
+          l => l.name.toLowerCase() === targetName.toLowerCase());
+        if (!list) {
+          if (this._view === 'list') this._renderLists();
+        } else if (list.id !== this._currentListId) {
+          // List was recreated since the snapshot: open the real one.
+          if (this._view === 'list') await this._openList(list.id, list.name);
+          else { this._currentListId = list.id; this._currentListName = list.name; }
+        } else if (this._view === 'list') {
+          this._renderListItems();
+        }
+      } else if (this._view === 'lists') {
+        this._renderLists();
+      }
+      if (this._view === 'add') {
+        // Master data just arrived: rebuild the add list, then restore
+        // the filter for whatever the user has typed meanwhile.  The
+        // input element itself is not replaced, so its focus and text
+        // selection survive.
+        const root = this._getRoot();
+        const input = root && root.querySelector('#og-add-input');
+        this._populateAddViewItems();
+        if (input && input.value) this._filterAddViewItems(input.value.trim());
+        this._refreshAddViewItems();
+      }
     }
 
     this._startPolling();
+    this._saveSnapshot();
 
-    // Load item-list-map in the background (expensive: fetches all lists' items)
+    // Load item-list-map in the background (fetches all lists' items)
     this._ws('ourgroceries_kiosk/get_item_list_map')
-      .then(map => { this._itemListMap = map || {}; this._refreshAddViewItems(); })
+      .then(map => {
+        this._itemListMap = map || {};
+        this._refreshAddViewItems();
+        this._saveSnapshot();
+      })
       .catch(() => {});
   }
 
@@ -339,6 +497,10 @@ class OurGroceriesKioskCard extends HTMLElement {
   }
 
   async _poll() {
+    // Never stack polls, and don't burn cloud requests while nobody is
+    // looking; visibilitychange triggers an immediate poll on return.
+    if (this._pollInFlight || document.hidden) return;
+    this._pollInFlight = true;
     try {
       // Fetch lists + categories in parallel; item-list-map loads separately
       // to avoid blocking the main poll update.
@@ -347,13 +509,7 @@ class OurGroceriesKioskCard extends HTMLElement {
         this._ws('ourgroceries_kiosk/get_categories'),
       ]);
       this._lists = listsResult.lists || [];
-      this._masterCategories = catResult.master_categories || {};
-      this._allCategories = catResult.categories || [];
-      this._categoryNameToId = catResult.category_name_to_id || {};
-      this._categoryIdMap = catResult.category_id_map || {};
-      this._masterItems = catResult.master_items || [];
-      this._masterNotes = {};
-      for (const mi of this._masterItems) { if (mi.note) this._masterNotes[mi.name.trim().toLowerCase()] = mi.note; }
+      this._applyCategories(catResult);
 
       if (this._view === 'lists') this._renderLists();
       else if (this._view === 'list' && this._currentListId) {
@@ -362,25 +518,38 @@ class OurGroceriesKioskCard extends HTMLElement {
         try {
           const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: this._currentListId });
           this._items = result.items || [];
+          this._itemsListId = this._currentListId;
           this._refreshAddViewItems();
         } catch (_) {}
       }
+      this._saveSnapshot();
 
       // Refresh item-list-map in the background (expensive call)
       this._ws('ourgroceries_kiosk/get_item_list_map')
-        .then(map => { this._itemListMap = map || {}; this._refreshAddViewItems(); })
+        .then(map => {
+          this._itemListMap = map || {};
+          this._refreshAddViewItems();
+          this._saveSnapshot();
+        })
         .catch(() => {});
     } catch (err) {
       console.warn('OG Kiosk: poll failed', err);
+    } finally {
+      this._pollInFlight = false;
     }
   }
 
   async _refreshListItems() {
     if (!this._currentListId) return;
+    const listId = this._currentListId;
     try {
-      const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: this._currentListId });
+      const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
+      if (this._currentListId !== listId) return;
       this._items = result.items || [];
+      this._itemsListId = listId;
+      this._itemsLoading = false;
       this._renderListItems();
+      this._saveSnapshot();
     } catch (err) {
       console.warn('OG Kiosk: refresh items failed', err);
     }
@@ -499,17 +668,31 @@ class OurGroceriesKioskCard extends HTMLElement {
   }
 
   async _openList(listId, listName) {
+    // Render immediately (with the items we already have for this list,
+    // or a spinner) instead of leaving the previous view up while the
+    // cloud roundtrip completes.
+    if (this._itemsListId !== listId) {
+      this._items = [];
+      this._itemsLoading = true;
+    }
     this._currentListId = listId;
     this._currentListName = listName;
+    this._renderListView();
 
     try {
       const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
+      if (this._currentListId !== listId) return;
       this._items = result.items || [];
+      this._itemsListId = listId;
     } catch (err) {
       console.error('OG Kiosk: failed to load list', err);
+      if (this._currentListId !== listId) return;
       this._items = [];
+      this._itemsListId = listId;
     }
-    this._renderListView();
+    this._itemsLoading = false;
+    if (this._view === 'list') this._renderListItems();
+    this._saveSnapshot();
   }
 
   /* ---- View: List Items ---- */
@@ -587,6 +770,12 @@ class OurGroceriesKioskCard extends HTMLElement {
     const container = root.querySelector('#og-items-container');
     const crossedContainer = root.querySelector('#og-crossed-container');
     if (!container || !crossedContainer) return;
+
+    if (this._itemsLoading && this._items.length === 0) {
+      container.innerHTML = '<div class="og-loading"><div class="og-loading-spinner"></div></div>';
+      crossedContainer.innerHTML = '';
+      return;
+    }
 
     const active = this._items.filter(i => !i.crossed_off);
     const crossedOff = this._items.filter(i => i.crossed_off);
@@ -724,47 +913,89 @@ class OurGroceriesKioskCard extends HTMLElement {
     return groups;
   }
 
-  /* ---- Cross-off actions ---- */
+  /* ---- Cross-off actions ----
+   * All mutations update local state (including the item->list map
+   * behind the "On X list" annotations) optimistically and roll back
+   * on failure.  Previously the map was only refreshed by the 30 s
+   * poll, so e.g. a just-added item did not show as "On Shopping List
+   * list" until the next poll cycle. */
+
+  _setOnList(name, listName, present) {
+    const key = (name || '').trim().toLowerCase();
+    if (!key || !listName) return;
+    const lists = this._itemListMap[key] || [];
+    if (present && !lists.includes(listName)) {
+      this._itemListMap[key] = [...lists, listName];
+    } else if (!present && lists.includes(listName)) {
+      const remaining = lists.filter(l => l !== listName);
+      if (remaining.length > 0) this._itemListMap[key] = remaining;
+      else delete this._itemListMap[key];
+    } else {
+      return;
+    }
+    this._refreshAddViewItems();
+  }
 
   async _toggleCrossedOff(itemId, crossOff) {
     if (!this._currentListId) return;
+    const item = this._items.find(i => i.id === itemId);
+    if (!item) return;
+    const previous = item.crossed_off;
+    item.crossed_off = crossOff;
+    item.crossed_off_at = crossOff ? Date.now() : 0;
+    this._setOnList(item.name, this._currentListName, !crossOff);
+    this._renderListItems();
     try {
       await this._ws('ourgroceries_kiosk/toggle_crossed_off', {
         list_id: this._currentListId, item_id: itemId, cross_off: crossOff,
       });
-      // Update local state immediately
-      const item = this._items.find(i => i.id === itemId);
-      if (item) item.crossed_off = crossOff;
-      this._renderListItems();
+      this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: toggle crossed off failed', err);
+      item.crossed_off = previous;
+      this._setOnList(item.name, this._currentListName, !previous);
+      this._renderListItems();
     }
   }
 
   async _deleteCrossedOff() {
     if (!this._currentListId) return;
+    const previousItems = this._items;
+    this._items = this._items.filter(i => !i.crossed_off);
+    this._renderListItems();
     try {
       await this._ws('ourgroceries_kiosk/delete_crossed_off', { list_id: this._currentListId });
-      this._items = this._items.filter(i => !i.crossed_off);
-      this._renderListItems();
+      this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: delete crossed off failed', err);
+      this._items = previousItems;
+      this._renderListItems();
     }
   }
 
   async _uncrossOffAll() {
     if (!this._currentListId) return;
     const crossed = this._items.filter(i => i.crossed_off);
+    crossed.forEach(item => {
+      item.crossed_off = false;
+      item.crossed_off_at = 0;
+      this._setOnList(item.name, this._currentListName, true);
+    });
+    this._renderListItems();
     try {
       await Promise.all(crossed.map(item =>
         this._ws('ourgroceries_kiosk/toggle_crossed_off', {
           list_id: this._currentListId, item_id: item.id, cross_off: false,
         })
       ));
-      crossed.forEach(item => { item.crossed_off = false; });
-      this._renderListItems();
+      this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: uncross all failed', err);
+      crossed.forEach(item => {
+        item.crossed_off = true;
+        this._setOnList(item.name, this._currentListName, false);
+      });
+      this._renderListItems();
     }
   }
 
@@ -795,26 +1026,83 @@ class OurGroceriesKioskCard extends HTMLElement {
 
   /* ---- Add / Remove item ---- */
 
+  _selectAddInputText() {
+    // After choosing an item, mark the typed text in full so the next
+    // thing typed replaces it instead of appending to it.  Only when
+    // the user actually typed something: tapping items with an empty
+    // field must not pop the keyboard up.  Called synchronously from
+    // the tap/Enter handler, before any await, and nothing in the
+    // add/poll refresh paths replaces the input element, so focus and
+    // selection survive the background updates.
+    const root = this._getRoot();
+    const input = root && root.querySelector('#og-add-input, #og-input');
+    if (!input || !input.value) return;
+    input.focus({ preventScroll: true });
+    input.select();
+    try { input.setSelectionRange(0, input.value.length); } catch (_) {}
+  }
+
   async _addItem(name) {
     if (!this._currentListId) return;
+    const listId = this._currentListId;
+    const listName = this._currentListName;
+    const key = name.trim().toLowerCase();
+    const wasOnList = (this._itemListMap[key] || []).includes(listName);
+    const alreadyActive = this._items.some(
+      i => !i.crossed_off && i.name.trim().toLowerCase() === key);
+
+    // Optimistic update, synchronously on tap: the "On X list"
+    // annotation and the list itself reflect the add immediately,
+    // not after the cloud roundtrip (or the next 30 s poll).
+    let tempItem = null;
+    if (!alreadyActive) {
+      const categoryName = this._masterCategories[key] || '';
+      tempItem = {
+        id: `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name,
+        crossed_off: false,
+        crossed_off_at: 0,
+        category_id: this._categoryNameToId[categoryName.toLowerCase()] || '',
+        note: this._masterNotes[key] || '',
+        photo_id: '',
+      };
+      this._items = [...this._items, tempItem];
+      if (this._view === 'list') this._renderListItems();
+    }
+    this._setOnList(name, listName, true);
+    this._selectAddInputText();
+    if (this._view === 'add') {
+      this._showAddViewStatus(`Added "${name}"`, null);
+    }
+
     try {
-      await this._ws('ourgroceries_kiosk/add_item', { list_id: this._currentListId, name });
+      await this._ws('ourgroceries_kiosk/add_item', { list_id: listId, name });
       this._addToHistory(name);
-      if (this._view === 'add') {
-        // Refresh items so "on list" indicators update and we can find the new item's ID
-        try {
-          const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: this._currentListId });
+      // Refresh items so the temporary entry is replaced by the real
+      // one (real id/category) and the toast can offer Edit.
+      try {
+        const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
+        if (this._currentListId === listId) {
           this._items = result.items || [];
+          this._itemsListId = listId;
+          if (this._view === 'list') this._renderListItems();
           this._refreshAddViewItems();
-        } catch (_) {}
+        }
+      } catch (_) {}
+      if (this._view === 'add') {
         const added = this._items.find(i => i.name.toLowerCase() === name.toLowerCase() && !i.crossed_off);
         this._showAddViewStatus(`Added "${name}"`, added ? added.id : null);
-      } else {
+      } else if (this._view === 'list') {
         this._showStatus(`Added "${name}"`, 'success');
-        await this._refreshListItems();
       }
+      this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: add item failed', err);
+      if (tempItem) {
+        this._items = this._items.filter(i => i.id !== tempItem.id);
+        if (this._view === 'list') this._renderListItems();
+      }
+      if (!wasOnList) this._setOnList(name, listName, false);
       if (this._view === 'add') {
         this._showAddViewStatus(`Failed to add "${name}"`);
       } else {
@@ -825,15 +1113,32 @@ class OurGroceriesKioskCard extends HTMLElement {
 
   async _removeItem(itemId) {
     if (!this._currentListId) return;
-    const item = this._items.find(i => i.id === itemId);
+    const index = this._items.findIndex(i => i.id === itemId);
+    const item = index >= 0 ? this._items[index] : null;
     const name = item ? item.name : 'item';
+
+    // Optimistic removal with rollback on failure.
+    if (item) {
+      this._items = this._items.filter(i => i.id !== itemId);
+      const stillActive = this._items.some(
+        i => !i.crossed_off
+          && i.name.trim().toLowerCase() === name.trim().toLowerCase());
+      if (!stillActive) this._setOnList(name, this._currentListName, false);
+      this._renderListItems();
+    }
     try {
       await this._ws('ourgroceries_kiosk/remove_item', { list_id: this._currentListId, item_id: itemId });
-      this._items = this._items.filter(i => i.id !== itemId);
       this._showStatus(`Removed "${name}"`, 'success');
-      this._renderListItems();
+      this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: remove failed', err);
+      if (item) {
+        const restored = [...this._items];
+        restored.splice(Math.min(index, restored.length), 0, item);
+        this._items = restored;
+        if (!item.crossed_off) this._setOnList(name, this._currentListName, true);
+        this._renderListItems();
+      }
       this._showStatus(`Failed to remove "${name}"`, 'error');
     }
   }
@@ -949,13 +1254,11 @@ class OurGroceriesKioskCard extends HTMLElement {
     if (!root) return;
 
     const backBtn = root.querySelector('#og-add-back');
-    if (backBtn) backBtn.addEventListener('click', async () => {
-      // Refresh items before going back so list view is up to date
-      try {
-        const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: this._currentListId });
-        this._items = result.items || [];
-      } catch (_) {}
+    if (backBtn) backBtn.addEventListener('click', () => {
+      // Go back immediately (local items are already up to date from
+      // the optimistic adds) and refresh in the background.
       this._renderListView();
+      this._refreshListItems();
     });
 
     const input = root.querySelector('#og-add-input');
@@ -972,10 +1275,10 @@ class OurGroceriesKioskCard extends HTMLElement {
         if (e.key === 'Enter') {
           const name = input.value.trim();
           if (name) {
+            // Keep the typed text, fully selected (see
+            // _selectAddInputText), so typing the next item replaces
+            // it.  The filtered list stays as it is until then.
             this._addItem(name);
-            input.value = '';
-            if (clearBtn) clearBtn.classList.add('hidden');
-            this._filterAddViewItems('');
           }
         }
       });
@@ -1221,6 +1524,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     const input = root.querySelector('#og-edit-name');
     const newName = input.value.trim();
     if (!newName || newName === this._editingItem.name) { this._editNameDirty = false; return; }
+    const oldName = this._editingItem.name;
 
     try {
       await this._ws('ourgroceries_kiosk/update_item', {
@@ -1230,6 +1534,11 @@ class OurGroceriesKioskCard extends HTMLElement {
       if (localItem) localItem.name = newName;
       this._editingItem.name = newName;
       this._editNameDirty = false;
+      if (localItem && !localItem.crossed_off) {
+        this._setOnList(oldName, this._currentListName, false);
+        this._setOnList(newName, this._currentListName, true);
+      }
+      this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: rename failed', err);
     }
@@ -1774,10 +2083,10 @@ class OurGroceriesKioskCard extends HTMLElement {
       if (onList) html += '<span class="ac-on-list">(on list)</span>';
       div.innerHTML = html;
       div.addEventListener('click', () => {
-        input.value = c.text;
+        // Keep the typed text fully selected so the next item typed
+        // replaces it (handled in _addItem).
         this._hideAutocomplete();
         this._addItem(c.text);
-        input.value = '';
       });
       dropdown.appendChild(div);
     });

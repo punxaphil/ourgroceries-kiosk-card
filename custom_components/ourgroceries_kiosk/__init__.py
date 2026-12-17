@@ -87,7 +87,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.http.register_view(OurGroceriesPhotoView())
 
     # Register as a Lovelace resource with cache-busting hash
-    card_url_versioned = f"{CARD_URL}?v={_js_cache_hash()}"
+    js_hash = await hass.async_add_executor_job(_js_cache_hash)
+    card_url_versioned = f"{CARD_URL}?v={js_hash}"
     await _async_register_lovelace_resource(hass, card_url_versioned)
 
     # Warm the backend cache in the background so the first card load
