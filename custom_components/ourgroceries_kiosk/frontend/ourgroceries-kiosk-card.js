@@ -220,6 +220,12 @@ class OurGroceriesKioskCard extends HTMLElement {
     // only their own contribution.
     this._pendingAdds = {};
     this._pendingAddCountByList = {};
+    // In-flight mutations per list.  Item reads wait for these and
+    // retry if one starts mid-read, so a pre-mutation reply can
+    // never overwrite optimistic rows/quantities.
+    this._pendingMutationsByList = {};
+    this._mutationEpochByList = {};
+    this._mutationWaitersByList = {};
     this._lastSnapshotJson = '';
     this._domBuilt = false;
     this._addViewHtmlCache = null;
@@ -299,6 +305,56 @@ class OurGroceriesKioskCard extends HTMLElement {
   async _ws(type, data = {}) {
     if (!this._hass || !this._hass.connection) throw new Error('No HA connection');
     return await this._hass.connection.sendMessagePromise({ type, ...data });
+  }
+
+  _beginMutation(listId) {
+    if (!listId) return;
+    this._pendingMutationsByList[listId] =
+      (this._pendingMutationsByList[listId] || 0) + 1;
+    this._mutationEpochByList[listId] =
+      (this._mutationEpochByList[listId] || 0) + 1;
+  }
+
+  _endMutation(listId) {
+    if (!listId) return;
+    this._pendingMutationsByList[listId] =
+      Math.max(0, (this._pendingMutationsByList[listId] || 0) - 1);
+    this._mutationEpochByList[listId] =
+      (this._mutationEpochByList[listId] || 0) + 1;
+    if (!this._pendingMutationsByList[listId]) {
+      const waiters = this._mutationWaitersByList[listId] || [];
+      delete this._mutationWaitersByList[listId];
+      waiters.forEach(resolve => resolve());
+    }
+  }
+
+  async _waitForMutations(listId) {
+    while (this._pendingMutationsByList[listId]) {
+      await new Promise(resolve => {
+        (this._mutationWaitersByList[listId]
+          || (this._mutationWaitersByList[listId] = [])).push(resolve);
+      });
+    }
+  }
+
+  // Fetch a list's items without ever accepting a reply that may
+  // predate a mutation: wait for in-flight mutations of that list
+  // before reading, and retry if one starts (or finishes) while the
+  // read is in flight.  Otherwise a stale reply overwrites
+  // optimistic rows/quantities and visibly undoes a cross-off or
+  // removal until the next poll.
+  async _fetchListItems(listId) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await this._waitForMutations(listId);
+      const epoch = this._mutationEpochByList[listId] || 0;
+      const result = await this._ws(
+        'ourgroceries_kiosk/get_list_items', { list_id: listId });
+      if ((this._mutationEpochByList[listId] || 0) === epoch
+        && !this._pendingMutationsByList[listId]) {
+        return result;
+      }
+    }
+    return null;
   }
 
   /* ---- Initial load ---- */
@@ -434,7 +490,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     const snapshotListId = renderedFromSnapshot ? this._currentListId : null;
     try {
       const itemsPromise = snapshotListId
-        ? this._ws('ourgroceries_kiosk/get_list_items', { list_id: snapshotListId })
+        ? this._fetchListItems(snapshotListId)
             .catch(() => null)
         : Promise.resolve(null);
       const [listsResult, catResult, itemsResult] = await Promise.all([
@@ -551,11 +607,11 @@ class OurGroceriesKioskCard extends HTMLElement {
         const listId = this._currentListId;
         const generation = this._itemsGeneration;
         try {
-          const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
+          const result = await this._fetchListItems(listId);
           // A tap during the fetch already updated quantity/annotation
           // optimistically; this reply predates it and must not win.
           // Neither may it land in another list opened meanwhile.
-          if (this._currentListId === listId
+          if (result && this._currentListId === listId
             && this._itemsGeneration === generation) {
             this._items = result.items || [];
             this._itemsListId = listId;
@@ -579,7 +635,8 @@ class OurGroceriesKioskCard extends HTMLElement {
     const listId = this._currentListId;
     const generation = this._itemsGeneration;
     try {
-      const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
+      const result = await this._fetchListItems(listId);
+      if (!result) return;
       if (this._currentListId !== listId) return;
       if (this._itemsGeneration !== generation) return;
       this._items = result.items || [];
@@ -721,7 +778,8 @@ class OurGroceriesKioskCard extends HTMLElement {
 
     const generation = this._itemsGeneration;
     try {
-      const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
+      const result = await this._fetchListItems(listId);
+      if (!result) return;
       if (this._currentListId !== listId) return;
       if (this._itemsGeneration !== generation) return;
       this._items = result.items || [];
@@ -1014,6 +1072,22 @@ class OurGroceriesKioskCard extends HTMLElement {
   _endMembership(entry) {
     const index = this._pendingMembership.indexOf(entry);
     if (index >= 0) this._pendingMembership.splice(index, 1);
+    // A map fetch that started during the mutation may still return
+    // pre-mutation membership after it succeeds.  Record the final
+    // local membership (success or rollback outcome, as currently
+    // reflected in the map) at the completion-time fetch sequence,
+    // so that fetch reconciles it instead of going stale.
+    this._membershipChanges.push({
+      seq: this._mapFetchSeq,
+      listName: entry.listName,
+      key: entry.key,
+      present: (this._itemListMap[entry.key] || [])
+        .includes(entry.listName),
+    });
+    if (this._membershipChanges.length > 200) {
+      this._membershipChanges.splice(
+        0, this._membershipChanges.length - 200);
+    }
   }
 
   _applyMembership(map, { listName, key, present }) {
@@ -1123,6 +1197,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     item.crossed_off = crossOff;
     item.crossed_off_at = crossOff ? Date.now() : 0;
     const membership = this._beginMembership(listName, item.name, !crossOff);
+    this._beginMutation(listId);
     this._setOnList(item.name, listName, !crossOff);
     this._renderListItems();
     try {
@@ -1143,6 +1218,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       this._renderListItemsIfCurrent(listId);
     } finally {
       this._endMembership(membership);
+      this._endMutation(listId);
     }
   }
 
@@ -1157,6 +1233,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._items.forEach((item, index) => {
       if (item.crossed_off) removed.push({ item, index });
     });
+    this._beginMutation(listId);
     this._itemsGeneration += 1;
     this._items = this._items.filter(i => !i.crossed_off);
     this._refreshAddViewItems();
@@ -1178,6 +1255,8 @@ class OurGroceriesKioskCard extends HTMLElement {
         this._refreshAddViewItems();
         this._renderListItemsIfCurrent(listId);
       }
+    } finally {
+      this._endMutation(listId);
     }
   }
 
@@ -1188,6 +1267,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     const crossed = this._items.filter(i => i.crossed_off && !i.pending);
     const memberships = crossed.map(
       item => this._beginMembership(listName, item.name, true));
+    this._beginMutation(listId);
     this._itemsGeneration += 1;
     crossed.forEach(item => {
       item.crossed_off = false;
@@ -1220,6 +1300,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       this._saveSnapshot();
     } finally {
       memberships.forEach(entry => this._endMembership(entry));
+      this._endMutation(listId);
     }
   }
 
@@ -1275,9 +1356,8 @@ class OurGroceriesKioskCard extends HTMLElement {
     if (this._pendingAddCountByList[listId]) return;
     const generation = this._itemsGeneration;
     try {
-      const result = await this._ws(
-        'ourgroceries_kiosk/get_list_items', { list_id: listId });
-      if (this._currentListId === listId
+      const result = await this._fetchListItems(listId);
+      if (result && this._currentListId === listId
         && this._itemsGeneration === generation) {
         this._items = result.items || [];
         this._itemsListId = listId;
@@ -1303,13 +1383,17 @@ class OurGroceriesKioskCard extends HTMLElement {
     const pendingKey = `${listId}:${key}`;
     const pending = this._pendingAdds[pendingKey]
       || (this._pendingAdds[pendingKey] = {
-        count: 0, succeeded: 0, wasOnList: false, localRow: false,
+        // Baseline membership is captured only when the group is
+        // created: a later overlapping tap reads the first tap's
+        // optimistic annotation, and treating that as pre-existing
+        // would keep the annotation even if every add fails.
+        count: 0, succeeded: 0, wasOnList, localRow: false,
       });
     pending.count += 1;
-    pending.wasOnList = pending.wasOnList || wasOnList;
     this._pendingAddCountByList[listId] =
       (this._pendingAddCountByList[listId] || 0) + 1;
     const membership = this._beginMembership(listName, name, true);
+    this._beginMutation(listId);
 
     // Optimistic update, synchronously on tap: the "On X list"
     // annotation and the list itself reflect the add immediately,
@@ -1423,6 +1507,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       this._pendingAddCountByList[listId] -= 1;
       if (pending.count <= 0) delete this._pendingAdds[pendingKey];
       this._endMembership(membership);
+      this._endMutation(listId);
     }
     // Replace temporary rows with real server data once the last
     // overlapping add settles (also after a failure, so a succeeded
@@ -1441,6 +1526,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     const name = item ? item.name : 'item';
 
     // Optimistic removal with rollback on failure.
+    this._beginMutation(listId);
     let membership = null;
     if (item) {
       this._itemsGeneration += 1;
@@ -1481,6 +1567,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       }
     } finally {
       if (membership) this._endMembership(membership);
+      this._endMutation(listId);
     }
   }
 
@@ -1850,24 +1937,30 @@ class OurGroceriesKioskCard extends HTMLElement {
     const newName = input.value.trim();
     if (!newName || newName === this._editingItem.name) { this._editNameDirty = false; return; }
     const oldName = this._editingItem.name;
-
+    const editingItem = this._editingItem;
+    const listId = this._currentListId;
+    const listName = this._currentListName;
+    this._beginMutation(listId);
     try {
       await this._ws('ourgroceries_kiosk/update_item', {
-        list_id: this._currentListId, item_id: this._editingItem.id, name: newName,
+        list_id: listId, item_id: editingItem.id, name: newName,
       });
-      const localItem = this._items.find(i => i.id === this._editingItem.id);
+      const localItem = this._currentListId === listId
+        ? this._items.find(i => i.id === editingItem.id) : null;
       if (localItem) localItem.name = newName;
-      this._itemsGeneration += 1;
-      this._editingItem.name = newName;
+      this._bumpItemsGenerationIfCurrent(listId);
+      editingItem.name = newName;
       this._editNameDirty = false;
       this._refreshAddViewItems();
       if (localItem && !localItem.crossed_off) {
-        this._setOnList(oldName, this._currentListName, false);
-        this._setOnList(newName, this._currentListName, true);
+        this._setOnList(oldName, listName, false);
+        this._setOnList(newName, listName, true);
       }
       this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: rename failed', err);
+    } finally {
+      this._endMutation(listId);
     }
   }
 
@@ -1877,18 +1970,23 @@ class OurGroceriesKioskCard extends HTMLElement {
     const textarea = root.querySelector('#og-edit-note');
     const newNote = textarea ? textarea.value : '';
     this._editNoteDirty = false;
-
+    const editingItem = this._editingItem;
+    const listId = this._currentListId;
+    this._beginMutation(listId);
     try {
       await this._ws('ourgroceries_kiosk/update_item_note', {
-        list_id: this._currentListId, item_id: this._editingItem.id,
-        item_name: this._editingItem.name, note: newNote,
+        list_id: listId, item_id: editingItem.id,
+        item_name: editingItem.name, note: newNote,
       });
-      const localItem = this._items.find(i => i.id === this._editingItem.id);
+      const localItem = this._currentListId === listId
+        ? this._items.find(i => i.id === editingItem.id) : null;
       if (localItem) localItem.note = newNote;
-      this._editingItem.note = newNote;
-      this._masterNotes[this._itemKey(this._editingItem.name)] = newNote;
+      editingItem.note = newNote;
+      this._masterNotes[this._itemKey(editingItem.name)] = newNote;
     } catch (err) {
       console.error('OG Kiosk: note save failed', err);
+    } finally {
+      this._endMutation(listId);
     }
   }
 
@@ -1913,19 +2011,24 @@ class OurGroceriesKioskCard extends HTMLElement {
     const newName = this._formatWithQuantity(baseName, newQty);
     input.value = newName;
     this._editNameDirty = false;
-
+    const editingItem = this._editingItem;
+    const listId = this._currentListId;
+    this._beginMutation(listId);
     try {
       await this._ws('ourgroceries_kiosk/update_item', {
-        list_id: this._currentListId, item_id: this._editingItem.id, name: newName,
+        list_id: listId, item_id: editingItem.id, name: newName,
       });
-      const localItem = this._items.find(i => i.id === this._editingItem.id);
+      const localItem = this._currentListId === listId
+        ? this._items.find(i => i.id === editingItem.id) : null;
       if (localItem) localItem.name = newName;
-      this._itemsGeneration += 1;
-      this._editingItem.name = newName;
+      this._bumpItemsGenerationIfCurrent(listId);
+      editingItem.name = newName;
       this._refreshAddViewItems();
     } catch (err) {
       console.error('OG Kiosk: quantity change failed', err);
       input.value = currentName;
+    } finally {
+      this._endMutation(listId);
     }
   }
 
@@ -1991,17 +2094,21 @@ class OurGroceriesKioskCard extends HTMLElement {
 
     this._renderEditView();
 
+    const listId = this._currentListId || '';
+    this._beginMutation(listId);
     try {
       await this._ws('ourgroceries_kiosk/set_item_category', {
         item_name: this._editingItem.name,
         category_name: categoryName === 'Uncategorized' ? '' : categoryName,
-        list_id: this._currentListId || '',
+        list_id: listId,
       });
     } catch (err) {
       console.error('OG Kiosk: category change failed', err);
       if (oldCategory === 'Uncategorized') delete this._masterCategories[itemKey];
       else this._masterCategories[itemKey] = oldCategory;
       this._editItemCategory = oldCategory;
+    } finally {
+      this._endMutation(listId);
     }
   }
 
