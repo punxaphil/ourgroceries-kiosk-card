@@ -198,7 +198,6 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._editItemCategory = null;
     this._settingsUnlocked = false;
     this._editNameDirty = false;
-    this._editReturnView = null;
     this._autocompleteIdx = -1;
     this._statusTimeoutId = null;
     this._pollId = null;
@@ -1071,15 +1070,14 @@ class OurGroceriesKioskCard extends HTMLElement {
     }
     this._setOnList(name, listName, true);
     this._selectAddInputText();
-    if (this._view === 'add') {
-      this._showAddViewStatus(`Added "${name}"`, null);
-    }
+    // No "Added" toast: the "On X list" annotation above already
+    // confirms the add on tap, so a toast would only cover the list.
 
     try {
       await this._ws('ourgroceries_kiosk/add_item', { list_id: listId, name });
       this._addToHistory(name);
       // Refresh items so the temporary entry is replaced by the real
-      // one (real id/category) and the toast can offer Edit.
+      // one (real id/category).
       try {
         const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
         if (this._currentListId === listId) {
@@ -1089,12 +1087,6 @@ class OurGroceriesKioskCard extends HTMLElement {
           this._refreshAddViewItems();
         }
       } catch (_) {}
-      if (this._view === 'add') {
-        const added = this._items.find(i => i.name.toLowerCase() === name.toLowerCase() && !i.crossed_off);
-        this._showAddViewStatus(`Added "${name}"`, added ? added.id : null);
-      } else if (this._view === 'list') {
-        this._showStatus(`Added "${name}"`, 'success');
-      }
       this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: add item failed', err);
@@ -1104,7 +1096,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       }
       if (!wasOnList) this._setOnList(name, listName, false);
       if (this._view === 'add') {
-        this._showAddViewStatus(`Failed to add "${name}"`);
+        this._showAddViewError(`Failed to add "${name}"`);
       } else {
         this._showStatus(`Failed to add "${name}"`, 'error');
       }
@@ -1355,39 +1347,18 @@ class OurGroceriesKioskCard extends HTMLElement {
     });
   }
 
-  _showAddViewStatus(message, editItemId) {
+  _showAddViewError(message) {
+    // Error toast only: a successful add is confirmed by the
+    // "On X list" annotation itself, with no toast on top of the list.
     const root = this._getRoot();
     const el = root && root.querySelector('#og-add-toast');
     if (!el) return;
     if (this._statusTimeoutId) clearTimeout(this._statusTimeoutId);
-    el.innerHTML = `
-      <span class="og-add-toast-text">${this._escHtml(message)}</span>
-      ${editItemId ? `<button class="og-add-toast-action" id="og-toast-edit">Edit</button>` : ''}
-    `;
+    el.textContent = message;
     el.classList.remove('hidden');
     el.classList.add('visible');
     // Prevent any tap on the toast from stealing focus/closing keyboard
-    el.addEventListener('mousedown', (e) => e.preventDefault());
-    if (editItemId) {
-      const editBtn = el.querySelector('#og-toast-edit');
-      if (editBtn) {
-        editBtn.addEventListener('touchend', (e) => {
-          e.preventDefault();
-          el.classList.remove('visible');
-          el.classList.add('hidden');
-          if (this._statusTimeoutId) clearTimeout(this._statusTimeoutId);
-          this._editReturnView = 'add';
-          this._showEditView(editItemId);
-        });
-        editBtn.addEventListener('click', () => {
-          el.classList.remove('visible');
-          el.classList.add('hidden');
-          if (this._statusTimeoutId) clearTimeout(this._statusTimeoutId);
-          this._editReturnView = 'add';
-          this._showEditView(editItemId);
-        });
-      }
-    }
+    el.onmousedown = (e) => e.preventDefault();
     this._statusTimeoutId = setTimeout(() => {
       el.classList.remove('visible');
       el.classList.add('hidden');
@@ -1509,13 +1480,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     if (this._editNameDirty && this._editingItem) this._handleEditNameSave();
     if (this._editNoteDirty && this._editingItem) this._handleEditNoteSave();
     this._editingItem = null;
-    const returnToAdd = this._editReturnView === 'add';
-    this._editReturnView = null;
-    if (returnToAdd) {
-      this._showAddView();
-    } else {
-      this._renderListView();
-    }
+    this._renderListView();
   }
 
   async _handleEditNameSave() {
@@ -2477,15 +2442,8 @@ class OurGroceriesKioskCard extends HTMLElement {
         opacity: 1; transition: opacity 0.25s ease;
         pointer-events: auto;
       }
-      .og-add-toast.hidden { opacity: 0; pointer-events: none; }
+      .og-add-toast.hidden { display: none; }
       .og-add-toast.visible { opacity: 1; }
-      .og-add-toast-text { flex: 1; }
-      .og-add-toast-action {
-        background: none; border: none; color: var(--accent-color, #4caf50);
-        font-size: 15px; font-weight: 700; text-transform: uppercase;
-        cursor: pointer; padding: 0 0 0 16px; touch-action: manipulation;
-      }
-      .og-add-toast-action:active { opacity: 0.7; }
       .og-add-view-body {
         display: flex; flex-direction: column;
       }
