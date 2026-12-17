@@ -226,6 +226,12 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._pendingMutationsByList = {};
     this._mutationEpochByList = {};
     this._mutationWaitersByList = {};
+    // Same-item mutations serialize on a per-item chain, so a
+    // rollback can never restore an earlier operation's optimistic
+    // state over a newer one.
+    this._itemMutationChains = {};
+    this._itemMutationPending = {};
+    this._quantityTotalsCache = null;
     this._lastSnapshotJson = '';
     this._domBuilt = false;
     this._addViewHtmlCache = null;
@@ -326,6 +332,43 @@ class OurGroceriesKioskCard extends HTMLElement {
       delete this._mutationWaitersByList[listId];
       waiters.forEach(resolve => resolve());
     }
+  }
+
+  // Serialize mutations of the same item: cross then immediately
+  // uncross, with both requests failing, must end at the server
+  // state — not at the first operation's optimistic state, which
+  // is what the second rollback would otherwise restore.
+  _enqueueItemMutation(itemId, run) {
+    const pending = this._itemMutationPending[itemId] || 0;
+    this._itemMutationPending[itemId] = pending + 1;
+    let result;
+    if (pending === 0) {
+      // Nothing in flight for this item: run synchronously so the
+      // optimistic update lands on the tap, as before.
+      try {
+        result = Promise.resolve(run());
+      } catch (err) {
+        result = Promise.reject(err);
+      }
+    } else {
+      const previous = this._itemMutationChains[itemId]
+        || Promise.resolve();
+      result = previous.catch(() => {}).then(run);
+    }
+    this._itemMutationChains[itemId] = result.catch(() => {});
+    result.catch(() => {}).then(() => {
+      this._itemMutationPending[itemId] -= 1;
+    });
+    return result;
+  }
+
+  _registerItemChain(itemId, promise) {
+    this._itemMutationPending[itemId] =
+      (this._itemMutationPending[itemId] || 0) + 1;
+    this._itemMutationChains[itemId] = promise.catch(() => {});
+    promise.catch(() => {}).then(() => {
+      this._itemMutationPending[itemId] -= 1;
+    });
   }
 
   async _waitForMutations(listId) {
@@ -787,11 +830,18 @@ class OurGroceriesKioskCard extends HTMLElement {
     } catch (err) {
       console.error('OG Kiosk: failed to load list', err);
       if (this._currentListId !== listId) return;
+      // A stale failure must not erase newer state (e.g. an item
+      // added and reconciled while this fetch was pending).
+      if (this._itemsGeneration !== generation) return;
       this._items = [];
       this._itemsListId = listId;
     }
     this._itemsLoading = false;
     if (this._view === 'list') this._renderListItems();
+    // The user may already be in the add view, whose rows rendered
+    // before quantities arrived; refresh them in place (the input
+    // element, focus and selection are untouched).
+    this._refreshAddViewItems();
     this._saveSnapshot();
   }
 
@@ -1129,20 +1179,46 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._refreshAddViewItems();
   }
 
-  _currentListQuantity(name) {
-    if (this._itemsListId && this._itemsListId !== this._currentListId) return 0;
-    const key = this._itemKey(name);
-    let quantity = 0;
-    for (const item of this._items) {
-      if (!item.crossed_off && this._itemKey(item.name) === key) {
-        quantity += this._parseQuantity(item.name.trim()).quantity;
+  // Base-name quantity totals for the current list, built once per
+  // items state.  Add-view rendering asks for every master row
+  // (2,000+ on a long-lived account); rescanning the shopping list
+  // per row meant hundreds of thousands of quantity parses per
+  // refresh on the UI thread.
+  _quantityTotals() {
+    const cache = this._quantityTotalsCache;
+    if (cache && cache.items === this._items
+      && cache.generation === this._itemsGeneration
+      && cache.itemsListId === this._itemsListId
+      && cache.currentListId === this._currentListId) {
+      return cache.totals;
+    }
+    const totals = {};
+    if (!this._itemsListId || this._itemsListId === this._currentListId) {
+      for (const item of this._items) {
+        if (item.crossed_off) continue;
+        const parsed = this._parseQuantity(item.name.trim());
+        const key = parsed.baseName.toLowerCase();
+        totals[key] = (totals[key] || 0) + parsed.quantity;
       }
     }
-    return quantity;
+    this._quantityTotalsCache = {
+      items: this._items,
+      generation: this._itemsGeneration,
+      itemsListId: this._itemsListId,
+      currentListId: this._currentListId,
+      totals,
+    };
+    return totals;
   }
 
-  _addViewDisplayName(name) {
-    const quantity = this._currentListQuantity(name);
+  _currentListQuantity(name) {
+    return this._quantityTotals()[this._itemKey(name)] || 0;
+  }
+
+  _addViewDisplayName(name, key, totals) {
+    const quantity = totals
+      ? (totals[key || this._itemKey(name)] || 0)
+      : this._currentListQuantity(name);
     return quantity > 1
       ? this._formatWithQuantity(this._parseQuantity(name.trim()).baseName, quantity)
       : name.trim();
@@ -1183,7 +1259,12 @@ class OurGroceriesKioskCard extends HTMLElement {
     }
   }
 
-  async _toggleCrossedOff(itemId, crossOff) {
+  _toggleCrossedOff(itemId, crossOff) {
+    return this._enqueueItemMutation(
+      itemId, () => this._toggleCrossedOffNow(itemId, crossOff));
+  }
+
+  async _toggleCrossedOffNow(itemId, crossOff) {
     if (!this._currentListId) return;
     const item = this._items.find(i => i.id === itemId);
     if (!item || item.pending) return;
@@ -1264,9 +1345,19 @@ class OurGroceriesKioskCard extends HTMLElement {
     if (!this._currentListId) return;
     const listId = this._currentListId;
     const listName = this._currentListName;
+    // Serialize with same-item mutations already in flight, then
+    // re-evaluate which items are actually crossed off.
+    const prior = this._items
+      .filter(i => i.crossed_off && !i.pending)
+      .map(i => this._itemMutationChains[i.id])
+      .filter(Boolean);
+    if (prior.length > 0) await Promise.allSettled(prior);
+    if (this._currentListId !== listId) return;
     const crossed = this._items.filter(i => i.crossed_off && !i.pending);
+    if (crossed.length === 0) return;
     const memberships = crossed.map(
       item => this._beginMembership(listName, item.name, true));
+    const run = async () => {
     this._beginMutation(listId);
     this._itemsGeneration += 1;
     crossed.forEach(item => {
@@ -1302,6 +1393,12 @@ class OurGroceriesKioskCard extends HTMLElement {
       memberships.forEach(entry => this._endMembership(entry));
       this._endMutation(listId);
     }
+    };
+    const bulk = run();
+    // Later same-item mutations queue behind the bulk operation,
+    // so its rollback cannot overwrite a newer successful toggle.
+    crossed.forEach(item => this._registerItemChain(item.id, bulk));
+    return bulk;
   }
 
   /* ---- Image lightbox ---- */
@@ -1516,7 +1613,12 @@ class OurGroceriesKioskCard extends HTMLElement {
     if (succeeded) this._saveSnapshot();
   }
 
-  async _removeItem(itemId) {
+  _removeItem(itemId) {
+    return this._enqueueItemMutation(
+      itemId, () => this._removeItemNow(itemId));
+  }
+
+  async _removeItemNow(itemId) {
     if (!this._currentListId) return;
     const listId = this._currentListId;
     const listName = this._currentListName;
@@ -1633,13 +1735,14 @@ class OurGroceriesKioskCard extends HTMLElement {
       }
     }
     allItems.sort((a, b) => b.addedCount - a.addedCount);
+    const totals = this._quantityTotals();
     let html = '';
     for (const entry of allItems) {
       const name = entry.name;
-      const key = name.toLowerCase();
-      const lists = this._itemListMap[this._itemKey(name)] || [];
-      const photoId = photoMap[key] || '';
-      const note = this._masterNotes[this._itemKey(name)] || '';
+      const key = this._itemKey(name);
+      const lists = this._itemListMap[key] || [];
+      const photoId = photoMap[name.toLowerCase()] || '';
+      const note = this._masterNotes[key] || '';
       let subtitle = '';
       if (lists.length === 1) {
         subtitle = `<span class="og-add-view-on-list">On ${this._escHtml(lists[0])} list</span>`;
@@ -1649,7 +1752,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       html += `
         <button class="og-add-view-item" data-name="${this._escAttr(name)}">
           <div class="og-add-view-item-text">
-            <span class="og-add-view-item-name">${this._escHtml(this._addViewDisplayName(name))}</span>
+            <span class="og-add-view-item-name">${this._escHtml(this._addViewDisplayName(name, key, totals))}</span>
             ${note ? `<span class="og-add-view-note">${this._escHtml(note)}</span>` : ''}
             ${subtitle}
           </div>
@@ -1766,11 +1869,13 @@ class OurGroceriesKioskCard extends HTMLElement {
     const container = root.querySelector('#og-add-items');
     if (!container) return;
 
+    const totals = this._quantityTotals();
     container.querySelectorAll('.og-add-view-item').forEach(btn => {
       const name = btn.dataset.name || '';
-      const lists = this._itemListMap[this._itemKey(name)] || [];
+      const key = this._itemKey(name);
+      const lists = this._itemListMap[key] || [];
       const nameEl = btn.querySelector('.og-add-view-item-name');
-      if (nameEl) nameEl.textContent = this._addViewDisplayName(name);
+      if (nameEl) nameEl.textContent = this._addViewDisplayName(name, key, totals);
       const subtitle = btn.querySelector('.og-add-view-on-list');
 
       if (lists.length > 0 && !subtitle) {
