@@ -126,6 +126,13 @@ async def _async_register_lovelace_resource(
         resources = hass.data.get("lovelace", {})
         if hasattr(resources, "resources"):
             res_collection = resources.resources
+            # async_items() does not read storage: if this setup runs
+            # before Lovelace has loaded its resources, the existing
+            # entry is invisible and a duplicate gets created next
+            # to it (observed on a Core restart).  Force the load.
+            if not getattr(res_collection, "loaded", True):
+                await res_collection.async_load()
+                res_collection.loaded = True
             matches = [
                 item for item in res_collection.async_items()
                 if CARD_URL in item.get("url", "")
