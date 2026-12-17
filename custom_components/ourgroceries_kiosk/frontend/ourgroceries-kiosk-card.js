@@ -203,6 +203,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._pollId = null;
     this._pollInFlight = false;
     this._itemsListId = null;
+    this._itemsGeneration = 0;
     this._itemsLoading = false;
     this._lastSnapshotJson = '';
     this._domBuilt = false;
@@ -375,7 +376,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       this._masterItems = snapshot.master_items || [];
       this._masterNotes = {};
       for (const mi of this._masterItems) { if (mi.note) this._masterNotes[mi.name.trim().toLowerCase()] = mi.note; }
-      this._itemListMap = snapshot.item_list_map || {};
+      this._itemListMap = this._normalizeItemListMap(snapshot.item_list_map);
       this._invalidateAddViewCache();
       return true;
     } catch (_) {
@@ -399,6 +400,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     // which list to open, fetch its items in the same roundtrip wave
     // instead of waiting for the lists first.
     let loadFailed = false;
+    const loadGeneration = this._itemsGeneration;
     try {
       const itemsPromise = renderedFromSnapshot && this._currentListId
         ? this._ws('ourgroceries_kiosk/get_list_items', { list_id: this._currentListId })
@@ -411,7 +413,8 @@ class OurGroceriesKioskCard extends HTMLElement {
       ]);
       this._lists = listsResult.lists || [];
       this._applyCategories(catResult);
-      if (itemsResult && this._itemsListId === this._currentListId) {
+      if (itemsResult && this._itemsListId === this._currentListId
+        && this._itemsGeneration === loadGeneration) {
         this._items = itemsResult.items || [];
         this._itemsLoading = false;
       }
@@ -468,8 +471,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     // Load item-list-map in the background (fetches all lists' items)
     this._ws('ourgroceries_kiosk/get_item_list_map')
       .then(map => {
-        this._itemListMap = map || {};
-        this._refreshAddViewItems();
+        this._applyItemListMap(map);
         this._saveSnapshot();
       })
       .catch(() => {});
@@ -514,11 +516,16 @@ class OurGroceriesKioskCard extends HTMLElement {
       else if (this._view === 'list' && this._currentListId) {
         await this._refreshListItems();
       } else if (this._view === 'add' && this._currentListId) {
+        const generation = this._itemsGeneration;
         try {
           const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: this._currentListId });
-          this._items = result.items || [];
-          this._itemsListId = this._currentListId;
-          this._refreshAddViewItems();
+          // A tap during the fetch already updated quantity/annotation
+          // optimistically; this reply predates it and must not win.
+          if (this._itemsGeneration === generation) {
+            this._items = result.items || [];
+            this._itemsListId = this._currentListId;
+            this._refreshAddViewItems();
+          }
         } catch (_) {}
       }
       this._saveSnapshot();
@@ -526,8 +533,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       // Refresh item-list-map in the background (expensive call)
       this._ws('ourgroceries_kiosk/get_item_list_map')
         .then(map => {
-          this._itemListMap = map || {};
-          this._refreshAddViewItems();
+          this._applyItemListMap(map);
           this._saveSnapshot();
         })
         .catch(() => {});
@@ -541,9 +547,11 @@ class OurGroceriesKioskCard extends HTMLElement {
   async _refreshListItems() {
     if (!this._currentListId) return;
     const listId = this._currentListId;
+    const generation = this._itemsGeneration;
     try {
       const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
       if (this._currentListId !== listId) return;
+      if (this._itemsGeneration !== generation) return;
       this._items = result.items || [];
       this._itemsListId = listId;
       this._itemsLoading = false;
@@ -678,9 +686,11 @@ class OurGroceriesKioskCard extends HTMLElement {
     this._currentListName = listName;
     this._renderListView();
 
+    const generation = this._itemsGeneration;
     try {
       const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
       if (this._currentListId !== listId) return;
+      if (this._itemsGeneration !== generation) return;
       this._items = result.items || [];
       this._itemsListId = listId;
     } catch (err) {
@@ -795,7 +805,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       html += `<div class="og-category-bar">${this._escHtml(cat)}</div>`;
 
       for (const item of items) {
-        const note = item.note || this._masterNotes[item.name.trim().toLowerCase()] || '';
+        const note = item.note || this._masterNotes[this._itemKey(item.name)] || '';
         html += `
           <div class="og-item" data-id="${this._escAttr(item.id)}">
             <div class="og-item-content" data-id="${this._escAttr(item.id)}">
@@ -905,7 +915,7 @@ class OurGroceriesKioskCard extends HTMLElement {
   _groupByCategory(items) {
     const groups = {};
     for (const item of items) {
-      const cat = this._masterCategories[item.name.trim().toLowerCase()] || (item.category_id && this._categoryIdMap[item.category_id]) || 'Uncategorized';
+      const cat = this._masterCategories[this._itemKey(item.name)] || (item.category_id && this._categoryIdMap[item.category_id]) || 'Uncategorized';
       if (!groups[cat]) groups[cat] = [];
       groups[cat].push(item);
     }
@@ -919,8 +929,73 @@ class OurGroceriesKioskCard extends HTMLElement {
    * poll, so e.g. a just-added item did not show as "On Shopping List
    * list" until the next poll cycle. */
 
+  /* Quantity lives in the item name itself: the server merges a
+   * duplicate add into "sallad (2)", and the list view renders that
+   * name as-is.  Identity is therefore the base name — the map, the
+   * master-list rows and duplicate detection all key on it, while the
+   * add row shows the current list's quantity as "sallad (2)". */
+
+  _itemKey(name) {
+    return this._parseQuantity((name || '').trim()).baseName.toLowerCase();
+  }
+
+  _normalizeItemListMap(map) {
+    const normalized = {};
+    for (const [name, lists] of Object.entries(map || {})) {
+      const key = this._itemKey(name);
+      if (!key || !Array.isArray(lists)) continue;
+      normalized[key] = normalized[key] || [];
+      for (const listName of lists) {
+        if (!normalized[key].includes(listName)) normalized[key].push(listName);
+      }
+    }
+    return normalized;
+  }
+
+  _applyItemListMap(map) {
+    const normalized = this._normalizeItemListMap(map);
+    // The fetch may predate an optimistic tap; local items are newer
+    // for the current list, so reconcile that list's membership from
+    // them instead of letting the stale map overwrite the tap.
+    if (this._currentListId && this._itemsListId === this._currentListId) {
+      for (const key of Object.keys(normalized)) {
+        normalized[key] = normalized[key].filter(l => l !== this._currentListName);
+        if (normalized[key].length === 0) delete normalized[key];
+      }
+      for (const item of this._items) {
+        if (item.crossed_off) continue;
+        const key = this._itemKey(item.name);
+        normalized[key] = normalized[key] || [];
+        if (!normalized[key].includes(this._currentListName)) {
+          normalized[key].push(this._currentListName);
+        }
+      }
+    }
+    this._itemListMap = normalized;
+    this._refreshAddViewItems();
+  }
+
+  _currentListQuantity(name) {
+    if (this._itemsListId && this._itemsListId !== this._currentListId) return 0;
+    const key = this._itemKey(name);
+    let quantity = 0;
+    for (const item of this._items) {
+      if (!item.crossed_off && this._itemKey(item.name) === key) {
+        quantity += this._parseQuantity(item.name.trim()).quantity;
+      }
+    }
+    return quantity;
+  }
+
+  _addViewDisplayName(name) {
+    const quantity = this._currentListQuantity(name);
+    return quantity > 1
+      ? this._formatWithQuantity(this._parseQuantity(name.trim()).baseName, quantity)
+      : name.trim();
+  }
+
   _setOnList(name, listName, present) {
-    const key = (name || '').trim().toLowerCase();
+    const key = this._itemKey(name);
     if (!key || !listName) return;
     const lists = this._itemListMap[key] || [];
     if (present && !lists.includes(listName)) {
@@ -940,6 +1015,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     const item = this._items.find(i => i.id === itemId);
     if (!item) return;
     const previous = item.crossed_off;
+    this._itemsGeneration += 1;
     item.crossed_off = crossOff;
     item.crossed_off_at = crossOff ? Date.now() : 0;
     this._setOnList(item.name, this._currentListName, !crossOff);
@@ -952,6 +1028,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     } catch (err) {
       console.error('OG Kiosk: toggle crossed off failed', err);
       item.crossed_off = previous;
+      this._itemsGeneration += 1;
       this._setOnList(item.name, this._currentListName, !previous);
       this._renderListItems();
     }
@@ -960,7 +1037,9 @@ class OurGroceriesKioskCard extends HTMLElement {
   async _deleteCrossedOff() {
     if (!this._currentListId) return;
     const previousItems = this._items;
+    this._itemsGeneration += 1;
     this._items = this._items.filter(i => !i.crossed_off);
+    this._refreshAddViewItems();
     this._renderListItems();
     try {
       await this._ws('ourgroceries_kiosk/delete_crossed_off', { list_id: this._currentListId });
@@ -968,6 +1047,8 @@ class OurGroceriesKioskCard extends HTMLElement {
     } catch (err) {
       console.error('OG Kiosk: delete crossed off failed', err);
       this._items = previousItems;
+      this._itemsGeneration += 1;
+      this._refreshAddViewItems();
       this._renderListItems();
     }
   }
@@ -975,6 +1056,7 @@ class OurGroceriesKioskCard extends HTMLElement {
   async _uncrossOffAll() {
     if (!this._currentListId) return;
     const crossed = this._items.filter(i => i.crossed_off);
+    this._itemsGeneration += 1;
     crossed.forEach(item => {
       item.crossed_off = false;
       item.crossed_off_at = 0;
@@ -990,6 +1072,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: uncross all failed', err);
+      this._itemsGeneration += 1;
       crossed.forEach(item => {
         item.crossed_off = true;
         this._setOnList(item.name, this._currentListName, false);
@@ -1045,16 +1128,29 @@ class OurGroceriesKioskCard extends HTMLElement {
     if (!this._currentListId) return;
     const listId = this._currentListId;
     const listName = this._currentListName;
-    const key = name.trim().toLowerCase();
+    const parsed = this._parseQuantity(name.trim());
+    const key = parsed.baseName.toLowerCase();
     const wasOnList = (this._itemListMap[key] || []).includes(listName);
-    const alreadyActive = this._items.some(
-      i => !i.crossed_off && i.name.trim().toLowerCase() === key);
+    const existing = this._items.find(
+      i => !i.crossed_off && this._itemKey(i.name) === key);
 
     // Optimistic update, synchronously on tap: the "On X list"
     // annotation and the list itself reflect the add immediately,
-    // not after the cloud roundtrip (or the next 30 s poll).
+    // not after the cloud roundtrip (or the next 30 s poll).  A
+    // duplicate add merges server-side into quantity in the name
+    // ("sallad" -> "sallad (2)"), so mirror that here: the add row
+    // must show "sallad (2)" on the second tap, not plain "sallad"
+    // until the list view is reopened.
+    this._itemsGeneration += 1;
     let tempItem = null;
-    if (!alreadyActive) {
+    let previousName = null;
+    if (existing) {
+      previousName = existing.name;
+      const current = this._parseQuantity(existing.name.trim());
+      existing.name = this._formatWithQuantity(
+        current.baseName, current.quantity + parsed.quantity);
+      if (this._view === 'list') this._renderListItems();
+    } else {
       const categoryName = this._masterCategories[key] || '';
       tempItem = {
         id: `temp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -1069,6 +1165,9 @@ class OurGroceriesKioskCard extends HTMLElement {
       if (this._view === 'list') this._renderListItems();
     }
     this._setOnList(name, listName, true);
+    // _setOnList is a no-op when the item was already on the list
+    // (the duplicate-tap case), so refresh the row explicitly.
+    this._refreshAddViewItems();
     this._selectAddInputText();
     // No "Added" toast: the "On X list" annotation above already
     // confirms the add on tap, so a toast would only cover the list.
@@ -1077,10 +1176,14 @@ class OurGroceriesKioskCard extends HTMLElement {
       await this._ws('ourgroceries_kiosk/add_item', { list_id: listId, name });
       this._addToHistory(name);
       // Refresh items so the temporary entry is replaced by the real
-      // one (real id/category).
+      // one (real id/category).  Skip the reply if another tap landed
+      // meanwhile — it predates that tap's optimistic quantity, and
+      // that tap's own refresh will bring the real data.
+      const generation = this._itemsGeneration;
       try {
         const result = await this._ws('ourgroceries_kiosk/get_list_items', { list_id: listId });
-        if (this._currentListId === listId) {
+        if (this._currentListId === listId
+          && this._itemsGeneration === generation) {
           this._items = result.items || [];
           this._itemsListId = listId;
           if (this._view === 'list') this._renderListItems();
@@ -1090,11 +1193,16 @@ class OurGroceriesKioskCard extends HTMLElement {
       this._saveSnapshot();
     } catch (err) {
       console.error('OG Kiosk: add item failed', err);
+      this._itemsGeneration += 1;
       if (tempItem) {
         this._items = this._items.filter(i => i.id !== tempItem.id);
-        if (this._view === 'list') this._renderListItems();
+      } else if (existing && previousName !== null) {
+        const local = this._items.find(i => i.id === existing.id);
+        if (local) local.name = previousName;
       }
+      if (this._view === 'list') this._renderListItems();
       if (!wasOnList) this._setOnList(name, listName, false);
+      this._refreshAddViewItems();
       if (this._view === 'add') {
         this._showAddViewError(`Failed to add "${name}"`);
       } else {
@@ -1111,11 +1219,12 @@ class OurGroceriesKioskCard extends HTMLElement {
 
     // Optimistic removal with rollback on failure.
     if (item) {
+      this._itemsGeneration += 1;
       this._items = this._items.filter(i => i.id !== itemId);
       const stillActive = this._items.some(
-        i => !i.crossed_off
-          && i.name.trim().toLowerCase() === name.trim().toLowerCase());
+        i => !i.crossed_off && this._itemKey(i.name) === this._itemKey(name));
       if (!stillActive) this._setOnList(name, this._currentListName, false);
+      this._refreshAddViewItems();
       this._renderListItems();
     }
     try {
@@ -1128,7 +1237,9 @@ class OurGroceriesKioskCard extends HTMLElement {
         const restored = [...this._items];
         restored.splice(Math.min(index, restored.length), 0, item);
         this._items = restored;
+        this._itemsGeneration += 1;
         if (!item.crossed_off) this._setOnList(name, this._currentListName, true);
+        this._refreshAddViewItems();
         this._renderListItems();
       }
       this._showStatus(`Failed to remove "${name}"`, 'error');
@@ -1192,7 +1303,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     for (const entry of allItems) {
       const name = entry.name;
       const key = name.toLowerCase();
-      const lists = this._itemListMap[key] || [];
+      const lists = this._itemListMap[this._itemKey(name)] || [];
       const photoId = photoMap[key] || '';
       const note = this._masterNotes[key] || '';
       let subtitle = '';
@@ -1204,7 +1315,7 @@ class OurGroceriesKioskCard extends HTMLElement {
       html += `
         <button class="og-add-view-item" data-name="${this._escAttr(name)}">
           <div class="og-add-view-item-text">
-            <span class="og-add-view-item-name">${this._escHtml(name)}</span>
+            <span class="og-add-view-item-name">${this._escHtml(this._addViewDisplayName(name))}</span>
             ${note ? `<span class="og-add-view-note">${this._escHtml(note)}</span>` : ''}
             ${subtitle}
           </div>
@@ -1323,8 +1434,9 @@ class OurGroceriesKioskCard extends HTMLElement {
 
     container.querySelectorAll('.og-add-view-item').forEach(btn => {
       const name = btn.dataset.name || '';
-      const key = name.toLowerCase();
-      const lists = this._itemListMap[key] || [];
+      const lists = this._itemListMap[this._itemKey(name)] || [];
+      const nameEl = btn.querySelector('.og-add-view-item-name');
+      if (nameEl) nameEl.textContent = this._addViewDisplayName(name);
       const subtitle = btn.querySelector('.og-add-view-on-list');
 
       if (lists.length > 0 && !subtitle) {
@@ -1371,10 +1483,10 @@ class OurGroceriesKioskCard extends HTMLElement {
     const item = this._items.find(i => i.id === itemId);
     if (!item) return;
     this._editingItem = { ...item };
-    this._editingItem.note = item.note || this._masterNotes[item.name.trim().toLowerCase()] || '';
+    this._editingItem.note = item.note || this._masterNotes[this._itemKey(item.name)] || '';
     this._editNameDirty = false;
     this._editNoteDirty = false;
-    this._editItemCategory = this._masterCategories[item.name.trim().toLowerCase()] || (item.category_id && this._categoryIdMap[item.category_id]) || 'Uncategorized';
+    this._editItemCategory = this._masterCategories[this._itemKey(item.name)] || (item.category_id && this._categoryIdMap[item.category_id]) || 'Uncategorized';
     this._renderEditView();
   }
 
@@ -1497,8 +1609,10 @@ class OurGroceriesKioskCard extends HTMLElement {
       });
       const localItem = this._items.find(i => i.id === this._editingItem.id);
       if (localItem) localItem.name = newName;
+      this._itemsGeneration += 1;
       this._editingItem.name = newName;
       this._editNameDirty = false;
+      this._refreshAddViewItems();
       if (localItem && !localItem.crossed_off) {
         this._setOnList(oldName, this._currentListName, false);
         this._setOnList(newName, this._currentListName, true);
@@ -1558,7 +1672,9 @@ class OurGroceriesKioskCard extends HTMLElement {
       });
       const localItem = this._items.find(i => i.id === this._editingItem.id);
       if (localItem) localItem.name = newName;
+      this._itemsGeneration += 1;
       this._editingItem.name = newName;
+      this._refreshAddViewItems();
     } catch (err) {
       console.error('OG Kiosk: quantity change failed', err);
       input.value = currentName;
@@ -1618,7 +1734,7 @@ class OurGroceriesKioskCard extends HTMLElement {
     const oldCategory = this._editItemCategory;
     this._editItemCategory = categoryName;
 
-    const itemKey = this._editingItem.name.trim().toLowerCase();
+    const itemKey = this._itemKey(this._editingItem.name);
     if (categoryName === 'Uncategorized') {
       delete this._masterCategories[itemKey];
     } else {
@@ -2037,13 +2153,13 @@ class OurGroceriesKioskCard extends HTMLElement {
     dropdown.innerHTML = '';
 
     const currentNamesLower = new Set(
-      this._items.filter(i => !i.crossed_off).map(i => i.name.toLowerCase())
+      this._items.filter(i => !i.crossed_off).map(i => this._itemKey(i.name))
     );
 
     candidates.slice(0, 10).forEach(c => {
       const div = document.createElement('div');
       div.className = 'ac-item';
-      const onList = currentNamesLower.has(c.text.toLowerCase());
+      const onList = currentNamesLower.has(this._itemKey(c.text));
       let html = query.length > 0 ? this._highlightMatch(c.text, query) : this._escHtml(c.text);
       if (onList) html += '<span class="ac-on-list">(on list)</span>';
       div.innerHTML = html;

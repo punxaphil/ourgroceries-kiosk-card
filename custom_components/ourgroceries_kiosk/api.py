@@ -18,6 +18,7 @@ Performance notes (measured against ourgroceries.com, 2026-12):
 
 import asyncio
 import logging
+import re
 import time
 from functools import wraps
 from typing import Any, Callable, Coroutine
@@ -376,7 +377,11 @@ class OurGroceriesAPI:
     async def get_item_list_map(self) -> dict:
         """Return a map of lowercase item names to lists they appear on.
 
-        Only includes non-crossed-off items.
+        Only includes non-crossed-off items.  Keys are base names:
+        quantity lives in the item name ("sallad (2)" after a duplicate
+        add), and the card's master-list rows key on the base name, so
+        a quantity suffix here would make the "On X list" annotation
+        vanish at the next poll.
         """
         return await self._shared_call(
             "item_list_map",
@@ -399,7 +404,10 @@ class OurGroceriesAPI:
             for item in items:
                 if item.get("crossed_off"):
                     continue
-                name = item.get("name", "").strip().lower()
+                name = re.sub(
+                    r"\s+\(\d+\)$", "",
+                    item.get("name", "").strip().lower(),
+                )
                 if name:
                     item_map.setdefault(name, [])
                     if list_name not in item_map[name]:
