@@ -1,5 +1,6 @@
 """OurGroceries Kiosk — HACS integration for managing OurGroceries lists."""
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -93,8 +94,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Warm the backend cache in the background so the first card load
     # after a restart does not wait for the (slow) master list fetch.
-    hass.async_create_background_task(
-        api.warm_cache(), f"{DOMAIN}_warm_cache"
+    hass.data[DOMAIN][f"{entry.entry_id}_warm_task"] = (
+        hass.async_create_background_task(
+            api.warm_cache(), f"{DOMAIN}_warm_cache"
+        )
     )
 
     return True
@@ -102,6 +105,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
+    warm_task = hass.data[DOMAIN].pop(f"{entry.entry_id}_warm_task", None)
+    if warm_task is not None and not warm_task.done():
+        warm_task.cancel()
+        try:
+            await warm_task
+        except asyncio.CancelledError:
+            pass
     api = hass.data[DOMAIN].pop(entry.entry_id, None)
     if api is not None:
         await api.close()

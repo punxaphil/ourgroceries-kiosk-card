@@ -66,6 +66,10 @@ def _auto_reauth(func: Callable[..., Coroutine[Any, Any, Any]]):
                 func.__name__,
                 first_err,
             )
+            if self._closed:
+                # Unloaded while the call was in flight: retrying
+                # would reopen a session nobody will close.
+                raise
             if self._client is client_before:
                 await self._force_relogin()
             return await func(self, *args, **kwargs)
@@ -92,14 +96,38 @@ class OurGroceriesAPI:
         # already in flight before a mutation cannot repopulate the
         # cache with pre-mutation data
         self._generations: dict[str, int] = {}
+        # Set by close(): a closed API must never reopen its pooled
+        # session (unload would never close the new one).
+        self._closed = False
 
     async def close(self) -> None:
-        """Close the pooled HTTP session."""
+        """Cancel outstanding work and close the pooled HTTP session.
+
+        Background warm-up and shielded shared reads may still be
+        running at unload; leaving them would let a retry recreate
+        the session on this removed instance, where nothing would
+        ever close it.  Mark closed first so no retry/login can
+        reopen the transport, then cancel and await the shared
+        reads before closing the session itself.
+        """
+        self._closed = True
+        inflight = [task for task in self._inflight.values()
+                    if not task.done()]
+        for task in inflight:
+            task.cancel()
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
+        self._inflight.clear()
         if self._http is not None and not self._http.closed:
             await self._http.close()
         self._http = None
 
+    def _raise_if_closed(self) -> None:
+        if self._closed:
+            raise RuntimeError("OurGroceries API is closed")
+
     def _http_session(self) -> aiohttp.ClientSession:
+        self._raise_if_closed()
         if self._http is None or self._http.closed:
             connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
             timeout = aiohttp.ClientTimeout(total=30)
@@ -109,18 +137,23 @@ class OurGroceriesAPI:
         return self._http
 
     async def _ensure_login(self) -> og.OurGroceries:
+        self._raise_if_closed()
         if self._client is not None and self._logged_in:
             return self._client
         async with self._login_lock:
+            self._raise_if_closed()
             if self._client is None or not self._logged_in:
                 self._client = og.OurGroceries(self._username, self._password)
                 await self._client.login()
                 self._logged_in = True
+        self._raise_if_closed()
         return self._client
 
     async def _force_relogin(self) -> None:
         """Drop the current session and create a fresh one."""
+        self._raise_if_closed()
         async with self._login_lock:
+            self._raise_if_closed()
             _LOGGER.info("OurGroceries: forcing fresh login")
             self._logged_in = False
             self._client = og.OurGroceries(self._username, self._password)
@@ -129,6 +162,7 @@ class OurGroceriesAPI:
 
     async def validate_credentials(self) -> bool:
         """Test login. Returns True on success, raises on failure."""
+        self._raise_if_closed()
         client = og.OurGroceries(self._username, self._password)
         await client.login()
         self._client = client
@@ -142,6 +176,8 @@ class OurGroceriesAPI:
         Assistant restart is served from cache instead of waiting for
         several sequential cloud roundtrips.
         """
+        if self._closed:
+            return
         results = await asyncio.gather(
             self.get_lists(),
             self.get_categories(),
@@ -160,6 +196,7 @@ class OurGroceriesAPI:
         TCP+TLS handshake every time.
         """
         client = await self._ensure_login()
+        self._raise_if_closed()
         body: dict[str, Any] = {"command": command}
         if client._team_id:
             body["teamId"] = client._team_id
@@ -197,6 +234,7 @@ class OurGroceriesAPI:
         ``ttl`` of 0 means "dedupe overlapping calls, but never serve a
         stored result".
         """
+        self._raise_if_closed()
         if ttl > 0:
             cached = self._cache.get(key)
             if cached is not None and cached[0] > time.monotonic():
@@ -351,7 +389,10 @@ class OurGroceriesAPI:
         for item in master_items:
             cat_id = item.get("categoryId", "")
             if cat_id and cat_id in cat_map:
-                name = item.get("value", "").strip().lower()
+                name = re.sub(
+                    r"\s+\(\d+\)$", "",
+                    item.get("value", "").strip().lower(),
+                )
                 if name:
                     master_categories[name] = cat_map[cat_id]
 
@@ -448,13 +489,23 @@ class OurGroceriesAPI:
                 return
 
         item_lower = item_name.strip().lower()
+        # Quantity lives in the name ("Milk (2)"), but the master
+        # entry is the base name ("Milk"): match the master list by
+        # base name, the shopping list by the full name.  Matching
+        # the master list by full name silently skipped it, and the
+        # old master category reappeared on the next refresh.
+        item_base = re.sub(r"\s+\(\d+\)$", "", item_lower)
 
         # Update master list
         master_items = master.get("list", {}).get("items", [])
         master_list_id = master.get("list", {}).get("id", "")
 
         for mi in master_items:
-            if mi.get("value", "").strip().lower() == item_lower:
+            master_base = re.sub(
+                r"\s+\(\d+\)$", "",
+                mi.get("value", "").strip().lower(),
+            )
+            if master_base == item_base:
                 await self._command(
                     "changeItemValue",
                     itemId=mi["id"],
