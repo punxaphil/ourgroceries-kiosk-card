@@ -1260,27 +1260,35 @@ class OurGroceriesKioskCard extends HTMLElement {
   }
 
   _toggleCrossedOff(itemId, crossOff) {
+    // Capture the originating list and item before enqueueing: a
+    // queued toggle that executes after navigation must still act
+    // on its own list, not be dropped or use the new list's context.
+    const context = {
+      listId: this._currentListId,
+      listName: this._currentListName,
+      item: this._items.find(i => i.id === itemId) || null,
+    };
     return this._enqueueItemMutation(
-      itemId, () => this._toggleCrossedOffNow(itemId, crossOff));
+      itemId, () => this._toggleCrossedOffNow(itemId, crossOff, context));
   }
 
-  async _toggleCrossedOffNow(itemId, crossOff) {
-    if (!this._currentListId) return;
-    const item = this._items.find(i => i.id === itemId);
+  async _toggleCrossedOffNow(itemId, crossOff, context) {
+    const listId = context ? context.listId : this._currentListId;
+    const listName = context ? context.listName : this._currentListName;
+    if (!listId) return;
+    const item = (this._currentListId === listId
+      ? this._items.find(i => i.id === itemId) : null)
+      || (context && context.item);
     if (!item || item.pending) return;
-    // Capture the originating list: rollback after navigation must
-    // restore that list's annotation, not the newly opened list's.
-    const listId = this._currentListId;
-    const listName = this._currentListName;
     const previous = item.crossed_off;
     const previousAt = item.crossed_off_at;
-    this._itemsGeneration += 1;
+    this._bumpItemsGenerationIfCurrent(listId);
     item.crossed_off = crossOff;
     item.crossed_off_at = crossOff ? Date.now() : 0;
     const membership = this._beginMembership(listName, item.name, !crossOff);
     this._beginMutation(listId);
     this._setOnList(item.name, listName, !crossOff);
-    this._renderListItems();
+    this._renderListItemsIfCurrent(listId);
     try {
       await this._ws('ourgroceries_kiosk/toggle_crossed_off', {
         list_id: listId, item_id: itemId, cross_off: crossOff,
@@ -1346,26 +1354,27 @@ class OurGroceriesKioskCard extends HTMLElement {
     const listId = this._currentListId;
     const listName = this._currentListName;
     // Serialize with same-item mutations already in flight, then
-    // re-evaluate which items are actually crossed off.
-    const prior = this._items
-      .filter(i => i.crossed_off && !i.pending)
+    // re-evaluate which captured items are actually crossed off.
+    // The bulk action belongs to its originating list even if the
+    // user navigates away while it waits.
+    const captured = this._items.filter(i => i.crossed_off && !i.pending);
+    const prior = captured
       .map(i => this._itemMutationChains[i.id])
       .filter(Boolean);
     if (prior.length > 0) await Promise.allSettled(prior);
-    if (this._currentListId !== listId) return;
-    const crossed = this._items.filter(i => i.crossed_off && !i.pending);
+    const crossed = captured.filter(i => i.crossed_off && !i.pending);
     if (crossed.length === 0) return;
     const memberships = crossed.map(
       item => this._beginMembership(listName, item.name, true));
     const run = async () => {
     this._beginMutation(listId);
-    this._itemsGeneration += 1;
+    this._bumpItemsGenerationIfCurrent(listId);
     crossed.forEach(item => {
       item.crossed_off = false;
       item.crossed_off_at = 0;
       this._setOnList(item.name, listName, true);
     });
-    this._renderListItems();
+    this._renderListItemsIfCurrent(listId);
     try {
       const results = await Promise.allSettled(crossed.map(item =>
         this._ws('ourgroceries_kiosk/toggle_crossed_off', {
@@ -1614,27 +1623,45 @@ class OurGroceriesKioskCard extends HTMLElement {
   }
 
   _removeItem(itemId) {
+    // Capture the originating list and item before enqueueing, so a
+    // queued removal never sends this item's id with another list's
+    // id after navigation.
+    const index = this._items.findIndex(i => i.id === itemId);
+    const context = {
+      listId: this._currentListId,
+      listName: this._currentListName,
+      index,
+      item: index >= 0 ? this._items[index] : null,
+    };
     return this._enqueueItemMutation(
-      itemId, () => this._removeItemNow(itemId));
+      itemId, () => this._removeItemNow(itemId, context));
   }
 
-  async _removeItemNow(itemId) {
-    if (!this._currentListId) return;
-    const listId = this._currentListId;
-    const listName = this._currentListName;
-    const index = this._items.findIndex(i => i.id === itemId);
-    const item = index >= 0 ? this._items[index] : null;
+  async _removeItemNow(itemId, context) {
+    const listId = context ? context.listId : this._currentListId;
+    const listName = context ? context.listName : this._currentListName;
+    if (!listId) return;
+    const currentIndex = this._currentListId === listId
+      ? this._items.findIndex(i => i.id === itemId) : -1;
+    const item = (currentIndex >= 0 ? this._items[currentIndex] : null)
+      || (context && context.item);
+    const index = currentIndex >= 0
+      ? currentIndex : (context ? context.index : -1);
     if (item && item.pending) return;
     const name = item ? item.name : 'item';
 
-    // Optimistic removal with rollback on failure.
+    // Optimistic removal with rollback on failure.  Local items are
+    // only touched while the originating list is displayed.
     this._beginMutation(listId);
     let membership = null;
     if (item) {
-      this._itemsGeneration += 1;
-      this._items = this._items.filter(i => i.id !== itemId);
-      const stillActive = this._items.some(
-        i => !i.crossed_off && this._itemKey(i.name) === this._itemKey(name));
+      this._bumpItemsGenerationIfCurrent(listId);
+      let stillActive = false;
+      if (this._currentListId === listId) {
+        this._items = this._items.filter(i => i.id !== itemId);
+        stillActive = this._items.some(
+          i => !i.crossed_off && this._itemKey(i.name) === this._itemKey(name));
+      }
       if (!item.crossed_off && !stillActive) {
         membership = this._beginMembership(listName, name, false);
         this._setOnList(name, listName, false);
